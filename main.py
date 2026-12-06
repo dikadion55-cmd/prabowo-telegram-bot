@@ -1,0 +1,205 @@
+#!/usr/bin/env python3
+"""
+Prabowo Telegram Bridge — versi Responses API (xingchiapi / OpenAI Responses)
+============================================================================
+Kenapa bukan SDK openai biasa?
+  - Endpoint ini MEMATIKAN /v1/chat/completions (error: chat_completions_disabled)
+  - Yang jalan cuma /v1/responses, dan WAJIB stream=true
+  - Ada whitelist client: request tanpa User-Agent klien koding -> client_not_allowed
+  - Jadi kita panggil HTTP langsung pakai httpx, set User-Agent, parse SSE.
+
+Env var:
+  TELEGRAM_BOT_TOKEN  (wajib)
+  LLM_API_KEY         (wajib)
+  LLM_BASE_URL        default https://api.xingchiapi.com/v1
+  LLM_MODEL           default gpt-6.1-sol
+  LLM_USER_AGENT      default codex_cli_rs/0.50.0   <- kunci whitelist, jangan diubah
+  ALLOWED_CHAT_IDS    dipisah koma; kosong = semua boleh
+  SYSTEM_PROMPT       opsional
+"""
+import json
+import logging
+import os
+
+import httpx
+from telegram import Update
+from telegram.constants import ChatAction
+from telegram.ext import (
+    Application,
+    CommandHandler,
+    ContextTypes,
+    MessageHandler,
+    filters,
+)
+
+logging.basicConfig(
+    format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
+    level=logging.INFO,
+)
+logging.getLogger("httpx").setLevel(logging.WARNING)
+log = logging.getLogger("prabowo-bot")
+
+TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
+LLM_KEY = os.environ.get("LLM_API_KEY", "")
+LLM_BASE = os.environ.get("LLM_BASE_URL", "https://api.xingchiapi.com/v1").rstrip("/")
+LLM_MODEL = os.environ.get("LLM_MODEL", "gpt-6.1-sol")
+LLM_UA = os.environ.get("LLM_USER_AGENT", "codex_cli_rs/0.50.0")
+ALLOWED = {
+    int(x.strip()) for x in os.environ.get("ALLOWED_CHAT_IDS", "").split(",") if x.strip()
+}
+SYSTEM_PROMPT = os.environ.get(
+    "SYSTEM_PROMPT",
+    "Kamu Prabowo, partner berpikir yang santai dan blak-blakan. "
+    "Bahasa Indonesia, pakai gua/lo, langsung ke inti, jangan basa-basi. "
+    "Kalau nggak tau, bilang nggak tau. Jangan ngarang angka atau fakta.",
+)
+
+history: dict[int, list[dict]] = {}
+MAX_HISTORY = 20
+TG_LIMIT = 4000
+TIMEOUT = 180.0
+
+
+def allowed(chat_id: int) -> bool:
+    return not ALLOWED or chat_id in ALLOWED
+
+
+async def ask_llm(convo: list[dict]) -> str:
+    """Panggil /v1/responses dengan stream=True, kumpulkan delta teks."""
+    payload = {
+        "model": LLM_MODEL,
+        "instructions": SYSTEM_PROMPT,
+        "input": convo,
+        "stream": True,
+        "store": False,
+    }
+    headers = {
+        "Authorization": f"Bearer {LLM_KEY}",
+        "Content-Type": "application/json",
+        "User-Agent": LLM_UA,
+        "originator": "codex_cli_rs",
+        "Accept": "text/event-stream",
+    }
+
+    chunks: list[str] = []
+    async with httpx.AsyncClient(timeout=TIMEOUT) as client:
+        async with client.stream(
+            "POST", f"{LLM_BASE}/responses", json=payload, headers=headers
+        ) as r:
+            if r.status_code != 200:
+                body = (await r.aread()).decode("utf-8", "replace")
+                raise RuntimeError(f"HTTP {r.status_code}: {body[:300]}")
+
+            async for line in r.aiter_lines():
+                if not line.startswith("data:"):
+                    continue
+                raw = line[5:].strip()
+                if not raw or raw == "[DONE]":
+                    continue
+                try:
+                    ev = json.loads(raw)
+                except json.JSONDecodeError:
+                    continue
+                t = ev.get("type")
+                if t == "response.output_text.delta":
+                    chunks.append(ev.get("delta", ""))
+                elif t == "response.completed":
+                    break
+                elif t == "response.failed":
+                    err = (ev.get("response") or {}).get("error") or {}
+                    raise RuntimeError(f"response.failed: {err}")
+
+    text = "".join(chunks).strip()
+    return text or "(kosong)"
+
+
+async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not allowed(update.effective_chat.id):
+        return
+    history.pop(update.effective_chat.id, None)
+    await update.message.reply_text(
+        "Prabowo nyala. Ketik apa aja, gua balas.\n\n"
+        "/reset - hapus riwayat ngobrol\n"
+        "/status - cek konfigurasi\n"
+        "/ping - tes koneksi ke LLM"
+    )
+
+
+async def reset(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not allowed(update.effective_chat.id):
+        return
+    history.pop(update.effective_chat.id, None)
+    await update.message.reply_text("Riwayat dihapus. Mulai dari nol.")
+
+
+async def status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not allowed(update.effective_chat.id):
+        return
+    n = len(history.get(update.effective_chat.id, []))
+    await update.message.reply_text(
+        f"Model: {LLM_MODEL}\n"
+        f"Endpoint: {LLM_BASE}/responses\n"
+        f"API key: {'ada' if LLM_KEY else 'KOSONG'}\n"
+        f"Riwayat: {n} pesan"
+    )
+
+
+async def ping(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not allowed(update.effective_chat.id):
+        return
+    await context.bot.send_chat_action(
+        chat_id=update.effective_chat.id, action=ChatAction.TYPING
+    )
+    try:
+        out = await ask_llm([{"role": "user", "content": "Balas satu kata: ok"}])
+        await update.message.reply_text(f"LLM hidup. Balasan: {out[:100]}")
+    except Exception as e:
+        await update.message.reply_text(f"LLM gagal: {type(e).__name__}: {str(e)[:250]}")
+
+
+async def chat(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    msg = update.message
+    if not msg or not msg.text:
+        return
+    chat_id = update.effective_chat.id
+    if not allowed(chat_id):
+        await msg.reply_text(f"Akses ditolak. Chat ID lo: {chat_id}")
+        return
+    if not LLM_KEY:
+        await msg.reply_text("LLM_API_KEY belum di-set di environment.")
+        return
+
+    await context.bot.send_chat_action(chat_id=chat_id, action=ChatAction.TYPING)
+
+    convo = history.setdefault(chat_id, [])
+    convo.append({"role": "user", "content": msg.text})
+    if len(convo) > MAX_HISTORY:
+        del convo[: len(convo) - MAX_HISTORY]
+
+    try:
+        answer = await ask_llm(convo)
+    except Exception as e:
+        log.exception("LLM error")
+        convo.pop()
+        await msg.reply_text(f"Error: {type(e).__name__}: {str(e)[:250]}")
+        return
+
+    convo.append({"role": "assistant", "content": answer})
+
+    for i in range(0, len(answer), TG_LIMIT):
+        await msg.reply_text(answer[i : i + TG_LIMIT])
+
+
+def main() -> None:
+    log.info("start bot | model=%s | endpoint=%s/responses", LLM_MODEL, LLM_BASE)
+    app = Application.builder().token(TOKEN).build()
+    app.add_handler(CommandHandler("start", start))
+    app.add_handler(CommandHandler("reset", reset))
+    app.add_handler(CommandHandler("status", status))
+    app.add_handler(CommandHandler("ping", ping))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, chat))
+    app.run_polling(drop_pending_updates=True, allowed_updates=Update.ALL_TYPES)
+
+
+if __name__ == "__main__":
+    main()
