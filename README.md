@@ -1,76 +1,38 @@
-# Prabowo Telegram Bot — Deploy ke Railway
+# Prabowo Telegram Bot
 
-Bot Telegram dua arah. Lo ketik di Telegram, dia balas pakai **xingchiapi** (`gpt-6.1-sol`).
-
-Status: **sudah dites live** — handler → LLM → balasan Telegram, semua lolos.
+Bot Telegram yang bisa **ngerjain tugas lo** — tanpa buka WorkBuddy.
 
 ---
 
-## Kenapa kodenya nggak pakai SDK `openai`
+## Arsitektur
 
-Endpoint xingchiapi punya 3 batasan yang gua temukan dari tes langsung:
+```
+┌─────────────┐   /task     ┌──────────────┐   claim    ┌──────────────┐
+│  Telegram   │ ──────────► │  Railway     │ ◄───────── │  WorkBuddy   │
+│  (lo)       │ ◄────────── │  bot + queue │            │  (worker)    │
+└─────────────┘   hasil     └──────────────┘            └──────────────┘
+                                   │
+                              SQLite /data
+```
 
-| Batasan | Error yang muncul |
+**Kenapa queue, bukan langsung?** Sandbox WorkBuddy hibernasi kalau idle. Jadi bot nggak bisa nunggu perintah 24 jam. Solusinya: bot tulis tugas ke antrean, worker (yang jalan di sesi WorkBuddy) ambil dan kerjain, hasilnya dikirim balik ke Telegram.
+
+Konsekuensi: **tugas nggak dikerjain real-time.** Dikerjain begitu sesi WorkBuddy aktif.
+
+---
+
+## Yang bisa dilakukan bot
+
+| Fitur | Cara pakai |
 |---|---|
-| `/v1/chat/completions` dimatikan | `chat_completions_disabled` |
-| `/v1/responses` wajib `stream: true` | `upstream_error` kalau `stream: false` |
-| Ada whitelist client | `client_not_allowed` kalau `User-Agent` bukan klien koding |
-
-Yang lolos whitelist ternyata **cuma `User-Agent`**. Header `x-openai-actor-authorization` nggak ngaruh (udah gua tes terpisah). Jadi kode pakai `httpx` langsung, set `User-Agent: codex_cli_rs/0.50.0`, dan parse SSE.
-
----
-
-## Langkah 1 — Push ke GitHub
-
-```bash
-cd /workspace/telegram-bot
-git init
-git add .
-git commit -m "telegram bot xingchiapi"
-gh repo create prabowo-telegram-bot --private --source=. --push
-```
-
-Kalau `gh` belum login: `gh auth login` → GitHub.com → HTTPS → login via browser.
-
----
-
-## Langkah 2 — Deploy di Railway
-
-1. Buka [railway.com](https://railway.com) → login pakai GitHub
-2. **New Project** → **Deploy from GitHub repo** → pilih `prabowo-telegram-bot`
-3. Railway baca `Dockerfile` otomatis, nggak perlu setting build
-
----
-
-## Langkah 3 — Set environment variables
-
-Tab **Variables** → **Raw Editor** → paste:
-
-```
-TELEGRAM_BOT_TOKEN=<token dari BotFather>
-ALLOWED_CHAT_IDS=<chat id lo>
-LLM_API_KEY=<key dari xingchiapi.com/keys>
-LLM_BASE_URL=https://api.xingchiapi.com/v1
-LLM_MODEL=gpt-6.1-sol
-LLM_USER_AGENT=codex_cli_rs/0.50.0
-```
-
-**Jangan ubah `LLM_USER_AGENT`.** Itu kunci buat lolos whitelist client. Kalau diganti, semua request kena `client_not_allowed`.
-
-`ALLOWED_CHAT_IDS` wajib diisi — tanpa itu siapa pun yang nemu bot lo bisa ngabisin kuota API lo.
-
----
-
-## Langkah 4 — Verifikasi
-
-1. Tab **Deployments** → log harus muncul:
-   ```
-   prabowo-bot - INFO - start bot | model=gpt-6.1-sol | endpoint=https://api.xingchiapi.com/v1/responses
-   telegram.ext.Application - INFO - Application started
-   ```
-2. Buka Telegram → `@Siriastuti_bot` → kirim **`/ping`**
-3. Harus balas `LLM hidup. Balasan: ok`
-4. Kalau `/ping` gagal tapi `/status` normal → masalahnya di LLM, bukan di bot
+| **Chat biasa** | Ketik apa aja, dijawab `gpt-6.1-sol` + web search |
+| **Kirim gambar** | Kirim foto, bisa dikasih caption pertanyaan |
+| **Kirim dokumen** | PDF, txt, md, csv, json, kode — maks 20 MB |
+| **Antrean tugas** | `/task <tugas>` → dikerjain worker, hasil ke Telegram |
+| **Cek antrean** | `/tasks` |
+| **Ambil hasil** | `/result <id>` |
+| **Batalkan** | `/cancel <id>` |
+| **Tes LLM** | `/ping` |
 
 ---
 
@@ -80,18 +42,99 @@ LLM_USER_AGENT=codex_cli_rs/0.50.0
 |---|---|
 | `/start` | Sapa + reset riwayat |
 | `/reset` | Hapus riwayat percakapan |
-| `/status` | Model, endpoint, status key, jumlah riwayat |
-| `/ping` | Tes koneksi ke LLM (paling berguna buat diagnosa) |
+| `/status` | Model, endpoint, status key |
+| `/ping` | Tes koneksi LLM |
+| `/task <tugas>` | Masukin tugas ke antrean |
+| `/tasks` | Lihat antrean |
+| `/result <id>` | Ambil hasil tugas |
+| `/cancel <id>` | Batalkan tugas pending |
 
 ---
 
-## Biaya
+## Environment variables
 
-| Item | Biaya |
-|---|---|
-| Railway Hobby | US$5/bulan (~Rp 80.000), termasuk US$5 pemakaian |
-| Bot polling | ~US$1–2/bulan (~Rp 16.000–32.000), masih masuk kredit |
-| xingchiapi | Tergantung paket mereka — cek dashboard |
+| Variable | Wajib | Default | Keterangan |
+|---|---|---|---|
+| `TELEGRAM_BOT_TOKEN` | ✅ | — | Dari BotFather |
+| `ALLOWED_CHAT_IDS` | ✅ | — | Chat ID yang boleh pakai, pisah koma |
+| `LLM_API_KEY` | ✅ | — | Key xingchiapi |
+| `LLM_BASE_URL` | | `https://api.xingchiapi.com/v1` | |
+| `LLM_MODEL` | | `gpt-6.1-sol` | |
+| `LLM_USER_AGENT` | | `codex_cli_rs/0.50.0` | **Jangan diubah** — kunci whitelist |
+| `QUEUE_API_TOKEN` | ✅ | — | Token buat worker akses antrean |
+| `DB_PATH` | | `/data/queue.db` | Wajib di volume biar persist |
+| `PORT` | | `8080` | Railway kasih otomatis |
+
+---
+
+## Deploy ke Railway
+
+### 1. Volume buat database
+
+**Ini wajib** — tanpa volume, antrean hilang tiap redeploy.
+
+- Service → **Settings** → **Volumes** → **Add Volume**
+- Mount path: `/data`
+
+### 2. Environment variables
+
+Tab **Variables** → **Raw Editor**:
+
+```
+TELEGRAM_BOT_TOKEN=<token dari BotFather>
+ALLOWED_CHAT_IDS=<chat id lo>
+LLM_API_KEY=<key xingchiapi>
+LLM_BASE_URL=https://api.xingchiapi.com/v1
+LLM_MODEL=gpt-6.1-sol
+LLM_USER_AGENT=codex_cli_rs/0.50.0
+QUEUE_API_TOKEN=<bikin random, misal: openssl rand -hex 24>
+DB_PATH=/data/queue.db
+```
+
+### 3. Domain publik
+
+Queue API butuh domain biar worker bisa akses:
+
+- Service → **Settings** → **Networking** → **Generate Domain**
+- Catat URL-nya, misal `prabowo-telegram-bot-production.up.railway.app`
+
+### 4. Cek jalan
+
+```
+curl https://<domain-lo>/health
+```
+
+Harus balas `{"ok":true,"stats":{}}`.
+
+---
+
+## Cara ngerjain tugas dari WorkBuddy
+
+Di sesi WorkBuddy, jalanin worker:
+
+```bash
+cd /workspace/telegram-bot
+export MODE=remote
+export QUEUE_API_URL=https://<domain-railway-lo>
+export QUEUE_API_TOKEN=<token yang lo set di Railway>
+export TELEGRAM_BOT_TOKEN=<token bot>
+export LLM_API_KEY=<key xingchiapi>
+python worker.py --once --limit 5
+```
+
+Atau cek antrean dulu tanpa ngerjain:
+
+```bash
+python worker.py --status
+```
+
+**Alurnya:**
+
+1. Lo kirim `/task bikin script python buat rename file` di Telegram
+2. Bot balas `Masuk antrean. ID: #3`
+3. Lo buka WorkBuddy, bilang "kerjain antrean"
+4. Prabowo jalanin worker → ambil tugas → kerjain → kirim hasil ke Telegram
+5. Lo dapat notif `✅ #3 selesai` + isi hasilnya di HP
 
 ---
 
@@ -99,29 +142,30 @@ LLM_USER_AGENT=codex_cli_rs/0.50.0
 
 | Gejala | Penyebab | Solusi |
 |---|---|---|
+| `queue api disabled` | `QUEUE_API_TOKEN` kosong | Isi di Railway Variables |
+| `401 unauthorized` | Token worker ≠ token Railway | Samain |
+| Antrean hilang setelah redeploy | Volume belum dipasang | Settings → Volumes → mount `/data` |
+| Tugas nyangkut `running` | Worker mati di tengah jalan | Otomatis balik ke `pending` setelah 30 menit |
 | `client_not_allowed` | `LLM_USER_AGENT` diubah | Kembalikan ke `codex_cli_rs/0.50.0` |
-| `chat_completions_disabled` | Ada kode yang masih pakai `/chat/completions` | Pastikan pakai `main.py` versi ini |
-| `upstream_error` | `stream: false` | Kode ini udah `stream: True` |
-| `HTTP 401` | API key salah/habis | Bikin key baru di xingchiapi.com/keys |
-| `Conflict: terminated by other getUpdates` | 2 instance jalan bareng | Hapus service duplikat di Railway |
-| `Akses ditolak` | Chat ID nggak ada di whitelist | Tambahin ID yang muncul di pesan itu |
+| `chat_completions_disabled` | Pakai endpoint lama | Harus `/v1/responses` |
 | Bot diem aja | Deploy crash | Cek log Deployments |
+
+---
+
+## Batasan yang perlu lo tau
+
+| Batasan | Sebab |
+|---|---|
+| Tugas nggak real-time | Worker cuma jalan pas sesi WorkBuddy aktif |
+| Nggak bisa voice note | xingchiapi nggak punya endpoint audio (404 semua) |
+| Cuma 1 model | Provider cuma punya `gpt-6.1-sol`, nggak ada fallback |
+| File maks 20 MB | Batas Bot API Telegram |
+| Isi dokumen dipotong 60.000 char | Biar konteks nggak jebol |
 
 ---
 
 ## Catatan jujur soal xingchiapi
 
-Namanya "**公益站**" (situs amal). Model bisnis begini biasanya relay, akun patungan, atau kuota gratis. Risikonya:
+Namanya "公益站" (situs amal). Model bisnis begini biasanya relay atau akun patungan. Risikonya: bisa mati tiba-tiba, key kebaca admin, rate limit ketat.
 
-- Bisa mati tiba-tiba tanpa notice
-- Key lo kebaca admin mereka
-- Rate limit ketat
-- Cuma 1 model tersedia (`gpt-6.1-sol`), nggak ada fallback
-
-Buat bot pribadi oke. Jangan taruh data sensitif, jangan simpan duit banyak di sana. Kalau butuh yang stabil, siapin opsi kedua (DeepSeek/OpenAI) — tinggal ganti `LLM_BASE_URL` + `LLM_MODEL`, tapi kodenya harus balik ke `chat/completions` karena mereka nggak semua support Responses API.
-
----
-
-## Kalau mau bot-nya nyambung ke sesi WorkBuddy
-
-Nggak bisa. Sandbox WorkBuddy hibernasi kalau idle, jadi nggak bisa jadi server 24 jam. Bot ini jawab sendiri pakai LLM — buat tugas berat tetap buka chat WorkBuddy.
+Buat kerja pribadi oke. Jangan taruh data sensitif, jangan simpan duit banyak di sana.

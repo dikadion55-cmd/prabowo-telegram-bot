@@ -34,6 +34,8 @@ from telegram.ext import (
     filters,
 )
 
+import db
+
 logging.basicConfig(
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
     level=logging.INFO,
@@ -363,18 +365,134 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         await msg.reply_text(answer[i : i + TG_LIMIT])
 
 
+async def task_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Masukin tugas ke antrean buat dikerjain WorkBuddy."""
+    msg = update.message
+    chat_id = update.effective_chat.id
+    if not allowed(chat_id):
+        await msg.reply_text(f"Akses ditolak. Chat ID lo: {chat_id}")
+        return
+
+    prompt = " ".join(context.args).strip() if context.args else ""
+    if not prompt:
+        await msg.reply_text(
+            "Format: `/task <tugas lo>`\n\n"
+            "Contoh:\n"
+            "`/task bikin script python buat rename file massal`\n"
+            "`/task rangkum 5 berita AI minggu ini`\n\n"
+            "Tugas masuk antrean, dikerjain begitu sesi WorkBuddy aktif, "
+            "hasilnya dikirim ke sini.",
+            parse_mode="Markdown",
+        )
+        return
+
+    tid = db.add(chat_id, update.effective_user.id, prompt)
+    await msg.reply_text(
+        f"Masuk antrean. ID: `#{tid}`\n\n"
+        f"Status: menunggu worker\n"
+        f"Cek: /tasks",
+        parse_mode="Markdown",
+    )
+
+
+async def tasks_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Lihat antrean tugas."""
+    chat_id = update.effective_chat.id
+    if not allowed(chat_id):
+        return
+
+    rows = db.list_tasks(chat_id=chat_id, limit=10)
+    if not rows:
+        await update.message.reply_text("Antrean kosong. Kirim `/task <tugas>` buat mulai.", parse_mode="Markdown")
+        return
+
+    icon = {"pending": "⏳", "running": "⚙️", "done": "✅", "error": "❌"}
+    lines = []
+    for r in rows:
+        p = r["prompt"].replace("\n", " ")[:60]
+        lines.append(f"{icon.get(r['status'],'?')} `#{r['id']}` {p}")
+    s = db.stats()
+    ringkas = " | ".join(f"{k}: {v}" for k, v in s.items()) or "kosong"
+    await update.message.reply_text(
+        "\n".join(lines) + f"\n\n_{ringkas}_",
+        parse_mode="Markdown",
+    )
+
+
+async def result_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Ambil hasil tugas tertentu."""
+    chat_id = update.effective_chat.id
+    if not allowed(chat_id):
+        return
+    if not context.args:
+        await update.message.reply_text("Format: `/result <id>`", parse_mode="Markdown")
+        return
+    try:
+        tid = int(context.args[0].lstrip("#"))
+    except ValueError:
+        await update.message.reply_text("ID harus angka.")
+        return
+
+    t = db.get(tid)
+    if not t or t["chat_id"] != chat_id:
+        await update.message.reply_text(f"Tugas #{tid} nggak ketemu.")
+        return
+
+    if t["status"] == "pending":
+        await update.message.reply_text(f"#{tid} masih di antrean.")
+    elif t["status"] == "running":
+        await update.message.reply_text(f"#{tid} lagi dikerjain.")
+    elif t["status"] == "error":
+        await update.message.reply_text(f"#{tid} gagal:\n{t['error'] or '?'}"[:4000])
+    else:
+        body = t["result"] or "(kosong)"
+        for i in range(0, len(body), TG_LIMIT):
+            await update.message.reply_text(body[i : i + TG_LIMIT])
+
+
+async def cancel_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Batalkan tugas yang masih pending."""
+    chat_id = update.effective_chat.id
+    if not allowed(chat_id):
+        return
+    if not context.args:
+        await update.message.reply_text("Format: `/cancel <id>`", parse_mode="Markdown")
+        return
+    try:
+        tid = int(context.args[0].lstrip("#"))
+    except ValueError:
+        await update.message.reply_text("ID harus angka.")
+        return
+    t = db.get(tid)
+    if not t or t["chat_id"] != chat_id:
+        await update.message.reply_text(f"Tugas #{tid} nggak ketemu.")
+        return
+    if t["status"] != "pending":
+        await update.message.reply_text(f"#{tid} udah {t['status']}, nggak bisa dibatalin.")
+        return
+    db.finish(tid, error="dibatalkan user")
+    await update.message.reply_text(f"#{tid} dibatalin.")
+
+
 def main() -> None:
+    db.init()
     log.info("start bot | model=%s | endpoint=%s/responses", LLM_MODEL, LLM_BASE)
     app = Application.builder().token(TOKEN).build()
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("reset", reset))
     app.add_handler(CommandHandler("status", status))
     app.add_handler(CommandHandler("ping", ping))
+    app.add_handler(CommandHandler("task", task_cmd))
+    app.add_handler(CommandHandler("tasks", tasks_cmd))
+    app.add_handler(CommandHandler("result", result_cmd))
+    app.add_handler(CommandHandler("cancel", cancel_cmd))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, chat))
     app.add_handler(
         MessageHandler(filters.PHOTO | filters.Document.IMAGE, handle_photo)
     )
     app.add_handler(MessageHandler(filters.Document.ALL, handle_document))
+
+    # bot jalan sebagai polling; web server (queue api) diurus run.py
     app.run_polling(drop_pending_updates=True, allowed_updates=Update.ALL_TYPES)
 
 

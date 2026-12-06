@@ -2,3 +2,7 @@
 __pycache__/
 *.pyc
 .venv/
+queue.db
+queue.db-wal
+queue.db-shm
+/data
