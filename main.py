@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
 """
-Prabowo Telegram Bridge — versi Responses API (xingchiapi / OpenAI Responses)
-============================================================================
-Kenapa bukan SDK openai biasa?
-  - Endpoint ini MEMATIKAN /v1/chat/completions (error: chat_completions_disabled)
+Prabowo Telegram Bridge — real-time (tanpa antrean)
+====================================================
+Bot Telegram yang langsung ngerjain tugas lo begitu pesan masuk.
+Nggak ada queue, nggak ada worker, nggak butuh volume/domain.
+
+Kenapa pakai Responses API langsung?
+  - Endpoint xingchiapi MEMATIKAN /v1/chat/completions
   - Yang jalan cuma /v1/responses, dan WAJIB stream=true
   - Ada whitelist client: request tanpa User-Agent klien koding -> client_not_allowed
   - Jadi kita panggil HTTP langsung pakai httpx, set User-Agent, parse SSE.
@@ -15,6 +18,7 @@ Env var:
   LLM_MODEL           default gpt-6.1-sol
   LLM_USER_AGENT      default codex_cli_rs/0.50.0   <- kunci whitelist, jangan diubah
   ALLOWED_CHAT_IDS    dipisah koma; kosong = semua boleh
+  WEB_SEARCH          default 1 (aktifkan web search live)
   SYSTEM_PROMPT       opsional
 """
 import base64
@@ -22,10 +26,12 @@ import io
 import json
 import logging
 import os
+import time
 
 import httpx
 from telegram import Update
-from telegram.constants import ChatAction
+from telegram.constants import ChatAction, ParseMode
+from telegram.error import BadRequest
 from telegram.ext import (
     Application,
     CommandHandler,
@@ -33,8 +39,6 @@ from telegram.ext import (
     MessageHandler,
     filters,
 )
-
-import db
 
 logging.basicConfig(
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
@@ -51,17 +55,20 @@ LLM_UA = os.environ.get("LLM_USER_AGENT", "codex_cli_rs/0.50.0")
 ALLOWED = {
     int(x.strip()) for x in os.environ.get("ALLOWED_CHAT_IDS", "").split(",") if x.strip()
 }
+WEB_SEARCH = os.environ.get("WEB_SEARCH", "1").lower() not in ("0", "false", "no", "off")
 SYSTEM_PROMPT = os.environ.get(
     "SYSTEM_PROMPT",
     "Kamu Prabowo, partner berpikir yang santai dan blak-blakan. "
     "Bahasa Indonesia, pakai gua/lo, langsung ke inti, jangan basa-basi. "
+    "Kalau butuh data terbaru (harga, berita, jadwal, skor), pakai web search. "
     "Kalau nggak tau, bilang nggak tau. Jangan ngarang angka atau fakta.",
 )
 
 history: dict[int, list[dict]] = {}
 MAX_HISTORY = 20
 TG_LIMIT = 4000
-TIMEOUT = 180.0
+TIMEOUT = 300.0
+EDIT_EVERY = 1.5                     # detik minimal antar edit pesan progress
 MAX_FILE = 20 * 1024 * 1024          # batas unduh dokumen (Bot API: 20 MB)
 MAX_DOC_CHARS = 60_000               # potong isi dokumen biar nggak jebol konteks
 TEXT_EXT = {
@@ -96,7 +103,27 @@ def img_part(data: bytes, mime: str) -> dict:
     return {"type": "input_image", "image_url": f"data:{mime};base64,{b64}"}
 
 
-async def ask_llm(convo: list[dict]) -> str:
+def md_to_html(text: str) -> str:
+    """Konversi markdown ringan -> HTML yang didukung Telegram."""
+    import html as _html
+    import re
+
+    t = _html.escape(text, quote=False)
+    t = re.sub(
+        r"```[a-zA-Z0-9_+-]*\n(.*?)```",
+        lambda m: f"<pre>{m.group(1)}</pre>",
+        t,
+        flags=re.S,
+    )
+    t = re.sub(r"`([^`\n]+)`", r"<code>\1</code>", t)
+    t = re.sub(r"\*\*([^*\n]+)\*\*", r"<b>\1</b>", t)
+    t = re.sub(r"(?<![\w*])\*([^*\n]+)\*(?![\w*])", r"<i>\1</i>", t)
+    t = re.sub(r"^#{1,6}\s*(.+)$", r"<b>\1</b>", t, flags=re.M)
+    t = re.sub(r"\[([^\]]+)\]\((https?://[^)\s]+)\)", r'<a href="\2">\1</a>', t)
+    return t
+
+
+async def ask_llm(convo: list[dict], on_delta=None) -> str:
     """Panggil /v1/responses dengan stream=True, kumpulkan delta teks."""
     payload = {
         "model": LLM_MODEL,
@@ -105,6 +132,9 @@ async def ask_llm(convo: list[dict]) -> str:
         "stream": True,
         "store": False,
     }
+    if WEB_SEARCH:
+        payload["tools"] = [{"type": "web_search"}]
+
     headers = {
         "Authorization": f"Bearer {LLM_KEY}",
         "Content-Type": "application/json",
@@ -135,6 +165,8 @@ async def ask_llm(convo: list[dict]) -> str:
                 t = ev.get("type")
                 if t == "response.output_text.delta":
                     chunks.append(ev.get("delta", ""))
+                    if on_delta:
+                        await on_delta("".join(chunks))
                 elif t == "response.completed":
                     break
                 elif t == "response.failed":
@@ -145,15 +177,103 @@ async def ask_llm(convo: list[dict]) -> str:
     return text or "(kosong)"
 
 
+async def send_long(msg, text: str) -> None:
+    """Kirim teks panjang, coba format HTML, fallback ke plain."""
+    parts = [text[i : i + TG_LIMIT] for i in range(0, len(text), TG_LIMIT)] or ["(kosong)"]
+    for p in parts:
+        try:
+            await msg.reply_text(md_to_html(p), parse_mode=ParseMode.HTML)
+        except BadRequest:
+            await msg.reply_text(p)
+
+
+async def stream_reply(msg, convo: list[dict], label: str = "⚙️ Ngerjain") -> str:
+    """
+    Real-time: kirim pesan progress, update tiap ~1.5 detik, lalu edit jadi
+    jawaban final. Return teks jawaban.
+    """
+    t0 = time.time()
+    placeholder = await msg.reply_text(f"{label}...")
+    last = [0.0]
+
+    async def on_delta(acc: str) -> None:
+        now = time.time()
+        if now - last[0] < EDIT_EVERY:
+            return
+        last[0] = now
+        preview = acc.strip()
+        if not preview:
+            return
+        head = preview[:3500]
+        try:
+            await placeholder.edit_text(
+                f"{label} ({int(now - t0)}s)\n\n{head}"
+                + ("…" if len(preview) > len(head) else ""),
+                parse_mode=None,
+            )
+        except BadRequest:
+            pass
+
+    try:
+        answer = await ask_llm(convo, on_delta=on_delta)
+    except Exception:
+        try:
+            await placeholder.delete()
+        except Exception:
+            pass
+        raise
+
+    dur = time.time() - t0
+    if len(answer) <= TG_LIMIT:
+        try:
+            await placeholder.edit_text(md_to_html(answer), parse_mode=ParseMode.HTML)
+            log.info("jawab %.1fs, %d char", dur, len(answer))
+            return answer
+        except BadRequest:
+            try:
+                await placeholder.edit_text(answer)
+                log.info("jawab %.1fs, %d char", dur, len(answer))
+                return answer
+            except BadRequest:
+                pass
+    try:
+        await placeholder.delete()
+    except Exception:
+        pass
+
+    await send_long(msg, answer)
+    log.info("jawab %.1fs, %d char", dur, len(answer))
+    return answer
+
+
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not allowed(update.effective_chat.id):
+        await update.message.reply_text(
+            f"Akses ditolak. Chat ID lo: {update.effective_chat.id}"
+        )
         return
     history.pop(update.effective_chat.id, None)
     await update.message.reply_text(
-        "Prabowo nyala. Ketik apa aja, gua balas.\n\n"
+        "Prabowo nyala — real-time, langsung dikerjain.\n\n"
+        "Ketik apa aja, gua kerjain + web search.\n"
+        "Bisa juga kirim gambar atau file (pdf/txt/csv/kode).\n\n"
         "/reset - hapus riwayat ngobrol\n"
         "/status - cek konfigurasi\n"
         "/ping - tes koneksi ke LLM"
+    )
+
+
+async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not allowed(update.effective_chat.id):
+        return
+    await update.message.reply_text(
+        "Cara pakai:\n"
+        "• Ketik apa aja → langsung dikerjain, ada web search\n"
+        "• Kirim foto + caption pertanyaan → dibaca\n"
+        "• Kirim file pdf/txt/csv/kode → dirangkum\n\n"
+        "/reset - hapus riwayat\n"
+        "/status - cek konfigurasi\n"
+        "/ping - tes LLM"
     )
 
 
@@ -172,7 +292,9 @@ async def status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         f"Model: {LLM_MODEL}\n"
         f"Endpoint: {LLM_BASE}/responses\n"
         f"API key: {'ada' if LLM_KEY else 'KOSONG'}\n"
-        f"Riwayat: {n} pesan"
+        f"Web search: {'aktif' if WEB_SEARCH else 'mati'}\n"
+        f"Riwayat: {n} pesan\n"
+        f"Mode: real-time (tanpa antrean)"
     )
 
 
@@ -182,11 +304,21 @@ async def ping(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await context.bot.send_chat_action(
         chat_id=update.effective_chat.id, action=ChatAction.TYPING
     )
+    t0 = time.time()
     try:
         out = await ask_llm([{"role": "user", "content": "Balas satu kata: ok"}])
-        await update.message.reply_text(f"LLM hidup. Balasan: {out[:100]}")
+        await update.message.reply_text(
+            f"LLM hidup ({time.time()-t0:.1f}s). Balasan: {out[:100]}"
+        )
     except Exception as e:
         await update.message.reply_text(f"LLM gagal: {type(e).__name__}: {str(e)[:250]}")
+
+
+def _push(chat_id: int, item: dict) -> None:
+    convo = history.setdefault(chat_id, [])
+    convo.append(item)
+    if len(convo) > MAX_HISTORY:
+        del convo[: len(convo) - MAX_HISTORY]
 
 
 async def chat(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -202,24 +334,18 @@ async def chat(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return
 
     await context.bot.send_chat_action(chat_id=chat_id, action=ChatAction.TYPING)
-
-    convo = history.setdefault(chat_id, [])
-    convo.append({"role": "user", "content": msg.text})
-    if len(convo) > MAX_HISTORY:
-        del convo[: len(convo) - MAX_HISTORY]
+    _push(chat_id, {"role": "user", "content": msg.text})
+    convo = history[chat_id]
 
     try:
-        answer = await ask_llm(convo)
+        answer = await stream_reply(msg, convo, "⚙️ Ngerjain")
     except Exception as e:
         log.exception("LLM error")
         convo.pop()
         await msg.reply_text(f"Error: {type(e).__name__}: {str(e)[:250]}")
         return
 
-    convo.append({"role": "assistant", "content": answer})
-
-    for i in range(0, len(answer), TG_LIMIT):
-        await msg.reply_text(answer[i : i + TG_LIMIT])
+    _push(chat_id, {"role": "assistant", "content": answer})
 
 
 async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -235,7 +361,6 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         await msg.reply_text("LLM_API_KEY belum di-set di environment.")
         return
 
-    # pilih sumber file terbesar
     if msg.photo:
         f = msg.photo[-1]
         mime = "image/jpeg"
@@ -258,27 +383,20 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         await msg.reply_text(f"Gagal ambil file: {type(e).__name__}")
         return
 
-    # Telegram kadang ngasih HEIC/format aneh; kirim apa adanya dulu
     caption = (msg.caption or "").strip() or "Jelaskan isi gambar ini."
     content = [{"type": "input_text", "text": caption}, img_part(raw, mime)]
-
-    convo = history.setdefault(chat_id, [])
-    convo.append({"role": "user", "content": content})
-    if len(convo) > MAX_HISTORY:
-        del convo[: len(convo) - MAX_HISTORY]
+    _push(chat_id, {"role": "user", "content": content})
+    convo = history[chat_id]
 
     try:
-        answer = await ask_llm(convo)
+        answer = await stream_reply(msg, convo, "⚙️ Baca gambar")
     except Exception as e:
         log.exception("LLM image error")
         convo.pop()
         await msg.reply_text(f"Error baca gambar: {type(e).__name__}: {str(e)[:250]}")
         return
 
-    convo.append({"role": "assistant", "content": answer})
-
-    for i in range(0, len(answer), TG_LIMIT):
-        await msg.reply_text(answer[i : i + TG_LIMIT])
+    _push(chat_id, {"role": "assistant", "content": answer})
 
 
 async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -312,7 +430,6 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         await msg.reply_text(f"Gagal ambil file: {type(e).__name__}")
         return
 
-    # ekstrak teks
     text = ""
     try:
         if ext == "pdf" or mime == "application/pdf":
@@ -346,153 +463,37 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         + ("\n\n(catatan: isi dipotong karena kepanjangan)" if truncated else "")
     )
 
-    convo = history.setdefault(chat_id, [])
-    convo.append({"role": "user", "content": prompt})
-    if len(convo) > MAX_HISTORY:
-        del convo[: len(convo) - MAX_HISTORY]
+    _push(chat_id, {"role": "user", "content": prompt})
+    convo = history[chat_id]
 
     try:
-        answer = await ask_llm(convo)
+        answer = await stream_reply(msg, convo, f"⚙️ Baca {name[:30]}")
     except Exception as e:
         log.exception("LLM doc error")
         convo.pop()
         await msg.reply_text(f"Error: {type(e).__name__}: {str(e)[:250]}")
         return
 
-    convo.append({"role": "assistant", "content": answer})
-
-    for i in range(0, len(answer), TG_LIMIT):
-        await msg.reply_text(answer[i : i + TG_LIMIT])
-
-
-async def task_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Masukin tugas ke antrean buat dikerjain WorkBuddy."""
-    msg = update.message
-    chat_id = update.effective_chat.id
-    if not allowed(chat_id):
-        await msg.reply_text(f"Akses ditolak. Chat ID lo: {chat_id}")
-        return
-
-    prompt = " ".join(context.args).strip() if context.args else ""
-    if not prompt:
-        await msg.reply_text(
-            "Format: `/task <tugas lo>`\n\n"
-            "Contoh:\n"
-            "`/task bikin script python buat rename file massal`\n"
-            "`/task rangkum 5 berita AI minggu ini`\n\n"
-            "Tugas masuk antrean, dikerjain begitu sesi WorkBuddy aktif, "
-            "hasilnya dikirim ke sini.",
-            parse_mode="Markdown",
-        )
-        return
-
-    tid = db.add(chat_id, update.effective_user.id, prompt)
-    await msg.reply_text(
-        f"Masuk antrean. ID: `#{tid}`\n\n"
-        f"Status: menunggu worker\n"
-        f"Cek: /tasks",
-        parse_mode="Markdown",
-    )
-
-
-async def tasks_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Lihat antrean tugas."""
-    chat_id = update.effective_chat.id
-    if not allowed(chat_id):
-        return
-
-    rows = db.list_tasks(chat_id=chat_id, limit=10)
-    if not rows:
-        await update.message.reply_text("Antrean kosong. Kirim `/task <tugas>` buat mulai.", parse_mode="Markdown")
-        return
-
-    icon = {"pending": "⏳", "running": "⚙️", "done": "✅", "error": "❌"}
-    lines = []
-    for r in rows:
-        p = r["prompt"].replace("\n", " ")[:60]
-        lines.append(f"{icon.get(r['status'],'?')} `#{r['id']}` {p}")
-    s = db.stats()
-    ringkas = " | ".join(f"{k}: {v}" for k, v in s.items()) or "kosong"
-    await update.message.reply_text(
-        "\n".join(lines) + f"\n\n_{ringkas}_",
-        parse_mode="Markdown",
-    )
-
-
-async def result_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Ambil hasil tugas tertentu."""
-    chat_id = update.effective_chat.id
-    if not allowed(chat_id):
-        return
-    if not context.args:
-        await update.message.reply_text("Format: `/result <id>`", parse_mode="Markdown")
-        return
-    try:
-        tid = int(context.args[0].lstrip("#"))
-    except ValueError:
-        await update.message.reply_text("ID harus angka.")
-        return
-
-    t = db.get(tid)
-    if not t or t["chat_id"] != chat_id:
-        await update.message.reply_text(f"Tugas #{tid} nggak ketemu.")
-        return
-
-    if t["status"] == "pending":
-        await update.message.reply_text(f"#{tid} masih di antrean.")
-    elif t["status"] == "running":
-        await update.message.reply_text(f"#{tid} lagi dikerjain.")
-    elif t["status"] == "error":
-        await update.message.reply_text(f"#{tid} gagal:\n{t['error'] or '?'}"[:4000])
-    else:
-        body = t["result"] or "(kosong)"
-        for i in range(0, len(body), TG_LIMIT):
-            await update.message.reply_text(body[i : i + TG_LIMIT])
-
-
-async def cancel_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Batalkan tugas yang masih pending."""
-    chat_id = update.effective_chat.id
-    if not allowed(chat_id):
-        return
-    if not context.args:
-        await update.message.reply_text("Format: `/cancel <id>`", parse_mode="Markdown")
-        return
-    try:
-        tid = int(context.args[0].lstrip("#"))
-    except ValueError:
-        await update.message.reply_text("ID harus angka.")
-        return
-    t = db.get(tid)
-    if not t or t["chat_id"] != chat_id:
-        await update.message.reply_text(f"Tugas #{tid} nggak ketemu.")
-        return
-    if t["status"] != "pending":
-        await update.message.reply_text(f"#{tid} udah {t['status']}, nggak bisa dibatalin.")
-        return
-    db.finish(tid, error="dibatalkan user")
-    await update.message.reply_text(f"#{tid} dibatalin.")
+    _push(chat_id, {"role": "assistant", "content": answer})
 
 
 def main() -> None:
-    db.init()
-    log.info("start bot | model=%s | endpoint=%s/responses", LLM_MODEL, LLM_BASE)
+    log.info(
+        "start bot | model=%s | endpoint=%s/responses | web_search=%s",
+        LLM_MODEL,
+        LLM_BASE,
+        WEB_SEARCH,
+    )
     app = Application.builder().token(TOKEN).build()
     app.add_handler(CommandHandler("start", start))
+    app.add_handler(CommandHandler("help", help_cmd))
     app.add_handler(CommandHandler("reset", reset))
     app.add_handler(CommandHandler("status", status))
     app.add_handler(CommandHandler("ping", ping))
-    app.add_handler(CommandHandler("task", task_cmd))
-    app.add_handler(CommandHandler("tasks", tasks_cmd))
-    app.add_handler(CommandHandler("result", result_cmd))
-    app.add_handler(CommandHandler("cancel", cancel_cmd))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, chat))
-    app.add_handler(
-        MessageHandler(filters.PHOTO | filters.Document.IMAGE, handle_photo)
-    )
+    app.add_handler(MessageHandler(filters.PHOTO | filters.Document.IMAGE, handle_photo))
     app.add_handler(MessageHandler(filters.Document.ALL, handle_document))
 
-    # bot jalan sebagai polling; web server (queue api) diurus run.py
     app.run_polling(drop_pending_updates=True, allowed_updates=Update.ALL_TYPES)
 
 
