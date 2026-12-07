@@ -5,23 +5,30 @@ Prabowo Telegram Bridge — real-time (tanpa antrean)
 Bot Telegram yang langsung ngerjain tugas lo begitu pesan masuk.
 Nggak ada queue, nggak ada worker, nggak butuh volume/domain.
 
-Kenapa pakai Responses API langsung?
-  - Endpoint xingchiapi MEMATIKAN /v1/chat/completions
-  - Yang jalan cuma /v1/responses, dan WAJIB stream=true
-  - Ada whitelist client: request tanpa User-Agent klien koding -> client_not_allowed
-  - Jadi kita panggil HTTP langsung pakai httpx, set User-Agent, parse SSE.
+Provider default: SubQ (https://api.subq.ai/v1) — OpenAI-compatible.
+  - Pakai endpoint /v1/responses (stateful, ada web search server-side)
+  - stream=true wajib biar bisa update progres real-time
+  - Gambar & dokumen diupload dulu ke /v1/files, lalu kirim file_id
+    (Responses nggak nerima base64 / image_url, harus file_id)
+  - Savant selalu reasoning sebelum jawab; reasoning-nya disembunyiin
+    dan nggak ikut masuk ke jawaban / riwayat
+  - Stream selesai di event `response.completed`, bukan `data: [DONE]`
+
+Provider lain (mis. xingchiapi) tetap bisa: set LLM_BASE_URL + LLM_MODEL.
+Kalau pakai xingchiapi, set LLM_USER_AGENT=codex_cli_rs/0.50.0 (whitelist).
 
 Env var:
   TELEGRAM_BOT_TOKEN  (wajib)
   LLM_API_KEY         (wajib)
-  LLM_BASE_URL        default https://api.xingchiapi.com/v1
-  LLM_MODEL           default gpt-6.1-sol
-  LLM_USER_AGENT      default codex_cli_rs/0.50.0   <- kunci whitelist, jangan diubah
+  LLM_BASE_URL        default https://api.subq.ai/v1
+  LLM_MODEL           default subq-savant-1.4
+  LLM_USER_AGENT      opsional (default: kosong)
   ALLOWED_CHAT_IDS    dipisah koma; kosong = semua boleh
-  WEB_SEARCH          default 1 (aktifkan web search live)
+  WEB_SEARCH          default 1 (aktifkan web search)
+  REASONING_EFFORT    low | high (default) | max
   SYSTEM_PROMPT       opsional
 """
-import base64
+import asyncio
 import io
 import json
 import logging
@@ -49,13 +56,21 @@ log = logging.getLogger("prabowo-bot")
 
 TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
 LLM_KEY = os.environ.get("LLM_API_KEY", "")
-LLM_BASE = os.environ.get("LLM_BASE_URL", "https://api.xingchiapi.com/v1").rstrip("/")
-LLM_MODEL = os.environ.get("LLM_MODEL", "gpt-6.1-sol")
-LLM_UA = os.environ.get("LLM_USER_AGENT", "codex_cli_rs/0.50.0")
+LLM_BASE = os.environ.get("LLM_BASE_URL", "https://api.subq.ai/v1").rstrip("/")
+LLM_MODEL = os.environ.get("LLM_MODEL", "subq-savant-1.4")
+LLM_UA = os.environ.get("LLM_USER_AGENT", "")
+REASONING_EFFORT = os.environ.get("REASONING_EFFORT", "high")
 ALLOWED = {
     int(x.strip()) for x in os.environ.get("ALLOWED_CHAT_IDS", "").split(",") if x.strip()
 }
 WEB_SEARCH = os.environ.get("WEB_SEARCH", "1").lower() not in ("0", "false", "no", "off")
+# Nama tool web search beda per provider:
+#   SubQ / OpenAI Responses -> web_search_preview
+#   xingchiapi & sebagian relay -> web_search
+# Default nebak dari base URL, tapi bisa dipaksa lewat SEARCH_TOOL_NAME.
+SEARCH_TOOL = os.environ.get("SEARCH_TOOL_NAME") or (
+    "web_search_preview" if "subq" in LLM_BASE or "openai.com" in LLM_BASE else "web_search"
+)
 SYSTEM_PROMPT = os.environ.get(
     "SYSTEM_PROMPT",
     "Kamu Prabowo, partner berpikir yang santai dan blak-blakan. "
@@ -97,10 +112,50 @@ def allowed(chat_id: int) -> bool:
     return not ALLOWED or chat_id in ALLOWED
 
 
-def img_part(data: bytes, mime: str) -> dict:
-    """Bikin content part input_image dari bytes gambar (base64 data URL)."""
-    b64 = base64.b64encode(data).decode()
-    return {"type": "input_image", "image_url": f"data:{mime};base64,{b64}"}
+def _plain_headers() -> dict:
+    """Header tanpa Content-Type (buat multipart / GET)."""
+    h = {"Authorization": f"Bearer {LLM_KEY}"}
+    if LLM_UA:
+        h["User-Agent"] = LLM_UA
+    return h
+
+
+def _json_headers() -> dict:
+    return {**_plain_headers(), "Content-Type": "application/json"}
+
+
+async def upload_file(data: bytes, filename: str) -> str:
+    """
+    Upload ke /v1/files, balikin file_id.
+    Responses API SubQ nggak nerima base64 / image_url, harus file_id.
+    """
+    async with httpx.AsyncClient(timeout=180) as client:
+        r = await client.post(
+            f"{LLM_BASE}/files",
+            headers=_plain_headers(),
+            files={"file": (filename, data)},
+            data={"purpose": "assistants"},
+        )
+        if r.status_code not in (200, 201):
+            raise RuntimeError(f"upload gagal HTTP {r.status_code}: {r.text[:200]}")
+        j = r.json()
+        fid = j.get("id") or j.get("file_id")
+        if not fid:
+            raise RuntimeError(f"upload gagal, respons aneh: {str(j)[:200]}")
+        status = j.get("status")
+        if status and status != "processed":
+            # tunggu sampai siap (PDF/Word perlu ekstraksi)
+            for _ in range(30):
+                await asyncio.sleep(1)
+                g = await client.get(f"{LLM_BASE}/files/{fid}", headers=_plain_headers())
+                st = (g.json() or {}).get("status") if g.status_code == 200 else None
+                if st == "processed":
+                    break
+                if st == "error":
+                    raise RuntimeError("file gagal diproses provider")
+            else:
+                raise RuntimeError("file kelamaan diproses provider")
+        return fid
 
 
 def md_to_html(text: str) -> str:
@@ -123,8 +178,11 @@ def md_to_html(text: str) -> str:
     return t
 
 
-async def ask_llm(convo: list[dict], on_delta=None) -> str:
-    """Panggil /v1/responses dengan stream=True, kumpulkan delta teks."""
+async def ask_llm(convo: list[dict], on_delta=None, on_status=None) -> str:
+    """
+    Panggil /v1/responses dengan stream=True, kumpulkan delta teks jawaban.
+    Reasoning delta TIDAK dihitung sebagai jawaban (SubQ streaming-kan terpisah).
+    """
     payload = {
         "model": LLM_MODEL,
         "instructions": SYSTEM_PROMPT,
@@ -133,20 +191,15 @@ async def ask_llm(convo: list[dict], on_delta=None) -> str:
         "store": False,
     }
     if WEB_SEARCH:
-        payload["tools"] = [{"type": "web_search"}]
-
-    headers = {
-        "Authorization": f"Bearer {LLM_KEY}",
-        "Content-Type": "application/json",
-        "User-Agent": LLM_UA,
-        "originator": "codex_cli_rs",
-        "Accept": "text/event-stream",
-    }
+        payload["tools"] = [{"type": SEARCH_TOOL}]
+    if REASONING_EFFORT:
+        payload["reasoning"] = {"effort": REASONING_EFFORT}
 
     chunks: list[str] = []
+    finished = False
     async with httpx.AsyncClient(timeout=TIMEOUT) as client:
         async with client.stream(
-            "POST", f"{LLM_BASE}/responses", json=payload, headers=headers
+            "POST", f"{LLM_BASE}/responses", json=payload, headers=_json_headers()
         ) as r:
             if r.status_code != 200:
                 body = (await r.aread()).decode("utf-8", "replace")
@@ -162,16 +215,28 @@ async def ask_llm(convo: list[dict], on_delta=None) -> str:
                     ev = json.loads(raw)
                 except json.JSONDecodeError:
                     continue
-                t = ev.get("type")
+                t = ev.get("type", "")
+
                 if t == "response.output_text.delta":
                     chunks.append(ev.get("delta", ""))
                     if on_delta:
                         await on_delta("".join(chunks))
+                elif t == "response.reasoning_text.delta":
+                    # reasoning: jangan masuk jawaban, cuma buat indikator
+                    if on_status:
+                        await on_status("reasoning")
+                elif t and t.startswith("response.web_search_call"):
+                    if on_status:
+                        await on_status("search")
                 elif t == "response.completed":
+                    finished = True
                     break
                 elif t == "response.failed":
-                    err = (ev.get("response") or {}).get("error") or {}
+                    err = (ev.get("response") or {}).get("error") or ev.get("error") or {}
                     raise RuntimeError(f"response.failed: {err}")
+
+    if not finished and not chunks:
+        raise RuntimeError("stream putus sebelum response.completed")
 
     text = "".join(chunks).strip()
     return text or "(kosong)"
@@ -195,6 +260,18 @@ async def stream_reply(msg, convo: list[dict], label: str = "⚙️ Ngerjain") -
     t0 = time.time()
     placeholder = await msg.reply_text(f"{label}...")
     last = [0.0]
+    status = [""]
+
+    async def on_status(kind: str) -> None:
+        # reasoning / search: cuma update teks kecil, jangan tiap delta
+        if status[0] == kind:
+            return
+        status[0] = kind
+        txt = "🧠 Lagi mikir" if kind == "reasoning" else "🌐 Lagi cari di web"
+        try:
+            await placeholder.edit_text(f"{txt}... ({int(time.time()-t0)}s)")
+        except BadRequest:
+            pass
 
     async def on_delta(acc: str) -> None:
         now = time.time()
@@ -207,7 +284,7 @@ async def stream_reply(msg, convo: list[dict], label: str = "⚙️ Ngerjain") -
         head = preview[:3500]
         try:
             await placeholder.edit_text(
-                f"{label} ({int(now - t0)}s)\n\n{head}"
+                f"{label} · {int(now - t0)}s\n\n{head}"
                 + ("…" if len(preview) > len(head) else ""),
                 parse_mode=None,
             )
@@ -215,7 +292,7 @@ async def stream_reply(msg, convo: list[dict], label: str = "⚙️ Ngerjain") -
             pass
 
     try:
-        answer = await ask_llm(convo, on_delta=on_delta)
+        answer = await ask_llm(convo, on_delta=on_delta, on_status=on_status)
     except Exception:
         try:
             await placeholder.delete()
@@ -291,6 +368,7 @@ async def status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await update.message.reply_text(
         f"Model: {LLM_MODEL}\n"
         f"Endpoint: {LLM_BASE}/responses\n"
+        f"Reasoning: {REASONING_EFFORT or '-'}\n"
         f"API key: {'ada' if LLM_KEY else 'KOSONG'}\n"
         f"Web search: {'aktif' if WEB_SEARCH else 'mati'}\n"
         f"Riwayat: {n} pesan\n"
@@ -384,7 +462,18 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         return
 
     caption = (msg.caption or "").strip() or "Jelaskan isi gambar ini."
-    content = [{"type": "input_text", "text": caption}, img_part(raw, mime)]
+    ext = (mime or "image/jpeg").split("/")[-1].replace("jpeg", "jpg")
+    try:
+        fid = await upload_file(raw, f"photo.{ext}")
+    except Exception as e:
+        log.exception("upload gambar gagal")
+        await msg.reply_text(f"Gagal upload gambar: {type(e).__name__}: {str(e)[:200]}")
+        return
+
+    content = [
+        {"type": "input_image", "file_id": fid},
+        {"type": "input_text", "text": caption},
+    ]
     _push(chat_id, {"role": "user", "content": content})
     convo = history[chat_id]
 
@@ -430,40 +519,46 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         await msg.reply_text(f"Gagal ambil file: {type(e).__name__}")
         return
 
-    text = ""
-    try:
-        if ext == "pdf" or mime == "application/pdf":
-            text = extract_pdf(raw)
-        elif ext in TEXT_EXT or mime.startswith("text/"):
-            text = raw.decode("utf-8", "replace")
-        else:
-            await msg.reply_text(
-                f"Format `{ext or mime}` belum didukung.\n"
-                "Yang bisa: pdf, txt, md, csv, json, log, kode (py/js/ts/go/java dll)."
-            )
-            return
-    except Exception as e:
-        await msg.reply_text(f"Gagal baca file: {type(e).__name__}: {str(e)[:150]}")
+    if not (ext in TEXT_EXT or ext == "pdf" or mime.startswith("text/")):
+        await msg.reply_text(
+            f"Format `{ext or mime}` belum didukung.\n"
+            "Yang bisa: pdf, txt, md, csv, json, log, kode (py/js/ts/go/java dll)."
+        )
         return
-
-    text = text.strip()
-    if not text:
-        await msg.reply_text("File-nya kosong atau teksnya nggak kebaca.")
-        return
-
-    truncated = False
-    if len(text) > MAX_DOC_CHARS:
-        text = text[:MAX_DOC_CHARS]
-        truncated = True
 
     caption = (msg.caption or "").strip() or "Rangkum dan jelaskan isi file ini."
-    prompt = (
-        f"{caption}\n\n"
-        f"--- isi file: {name} ---\n{text}\n--- akhir file ---"
-        + ("\n\n(catatan: isi dipotong karena kepanjangan)" if truncated else "")
-    )
 
-    _push(chat_id, {"role": "user", "content": prompt})
+    # SubQ Responses cuma nerima file_id -> upload dulu, biar 4M konteks kepakai
+    try:
+        fid = await upload_file(raw, name)
+    except Exception as e:
+        log.exception("upload dokumen gagal, fallback ke ekstraksi teks")
+        try:
+            text = extract_pdf(raw) if (ext == "pdf" or mime == "application/pdf") else raw.decode("utf-8", "replace")
+        except Exception as e2:
+            await msg.reply_text(f"Gagal baca file: {type(e2).__name__}: {str(e2)[:150]}")
+            return
+        text = text.strip()
+        if not text:
+            await msg.reply_text("File-nya kosong atau teksnya nggak kebaca.")
+            return
+        if len(text) > MAX_DOC_CHARS:
+            text = text[:MAX_DOC_CHARS] + "\n\n(catatan: isi dipotong)"
+        _push(chat_id, {"role": "user", "content": f"{caption}\n\n--- isi file: {name} ---\n{text}\n--- akhir file ---"})
+        convo = history[chat_id]
+        try:
+            answer = await stream_reply(msg, convo, f"⚙️ Baca {name[:30]}")
+        except Exception as e3:
+            convo.pop()
+            await msg.reply_text(f"Error: {type(e3).__name__}: {str(e3)[:250]}")
+            return
+        _push(chat_id, {"role": "assistant", "content": answer})
+        return
+
+    _push(chat_id, {"role": "user", "content": [
+        {"type": "input_file", "file_id": fid},
+        {"type": "input_text", "text": caption},
+    ]})
     convo = history[chat_id]
 
     try:
