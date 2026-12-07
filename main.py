@@ -197,7 +197,11 @@ async def ask_llm(convo: list[dict], on_delta=None, on_status=None) -> str:
 
     chunks: list[str] = []
     finished = False
-    async with httpx.AsyncClient(timeout=TIMEOUT) as client:
+    final_obj: dict = {}
+    # read=None: SSE bisa nggak ngirim byte apa-apa selagi reasoning jalan,
+    # timeout read default bakal motong stream yang sehat.
+    timeout = httpx.Timeout(connect=20.0, read=None, write=30.0, pool=20.0)
+    async with httpx.AsyncClient(timeout=timeout) as client:
         async with client.stream(
             "POST", f"{LLM_BASE}/responses", json=payload, headers=_json_headers()
         ) as r:
@@ -230,6 +234,7 @@ async def ask_llm(convo: list[dict], on_delta=None, on_status=None) -> str:
                         await on_status("search")
                 elif t == "response.completed":
                     finished = True
+                    final_obj = ev.get("response") or {}
                     break
                 elif t == "response.failed":
                     err = (ev.get("response") or {}).get("error") or ev.get("error") or {}
@@ -239,7 +244,19 @@ async def ask_llm(convo: list[dict], on_delta=None, on_status=None) -> str:
         raise RuntimeError("stream putus sebelum response.completed")
 
     text = "".join(chunks).strip()
-    return text or "(kosong)"
+    if text:
+        return text
+
+    # Jaga-jaga: provider yang cuma ngirim response.completed (non-streamed body)
+    final = (final_obj or {}).get("output_text") or ""
+    if not final:
+        parts = []
+        for item in (final_obj or {}).get("output") or []:
+            for c in item.get("content") or []:
+                if isinstance(c, dict) and c.get("text"):
+                    parts.append(c["text"])
+        final = "".join(parts)
+    return final.strip() or "(kosong)"
 
 
 async def send_long(msg, text: str) -> None:
